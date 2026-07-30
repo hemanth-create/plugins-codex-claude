@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "recall",
+  "displayName": "Recall",
+  "description": "Persistent code and decision memory. Indexes codebases into a queryable graph, remembers why things were built the way they were, and surfaces both automatically at session start.",
+  "version": "0.1.0",
+  "author": {
+    "name": "hemanth-create",
+    "url": "https://github.com/hemanth-create"
+  },
+  "repository": "https://github.com/hemanth-create/plugins-codex-claude",
+  "license": "MIT",
+  "keywords": ["memory", "code-intelligence", "knowledge-graph", "mcp"]
+}

@@ -29,10 +29,57 @@ without repeating yourself every session.
 with it. Anchors are stored by *qualified name*, not row id, so they survive
 re-indexing.
 
-## Status
+## Install
 
-Early. The indexer, graph queries, and memory store work. The MCP server and
-Claude Code plugin are in progress.
+```bash
+uv venv && uv pip install --python .venv/bin/python -e .
+```
+
+### As a Claude Code plugin (recommended)
+
+The plugin bundles the MCP server and adds the hooks that make it automatic.
+
+```bash
+claude plugin validate ./plugin   # optional sanity check
+```
+
+Then add this repository as a plugin source and enable `recall`. On session
+start it injects your standing preferences and this project's recorded
+decisions; after every edit it refreshes the index in the background.
+
+### As a plain MCP server
+
+Works with anything that speaks MCP — Codex, Cursor, Windsurf:
+
+```json
+{
+  "mcpServers": {
+    "recall": { "command": "recall-mcp" }
+  }
+}
+```
+
+### From the shell
+
+```bash
+recall index .
+recall search handler --kind function
+recall trace src.app.login --direction callers
+recall remember "Rejected JWT rotation" --kind decision \
+  --body "Clients cannot retry, so rotation would strand them." \
+  --anchor src.auth.session.refresh
+recall why src.auth.session.refresh
+```
+
+## The 13 MCP tools
+
+| | |
+| --- | --- |
+| `index_project` `list_projects` | Build and inspect the index |
+| `search_code` `trace_calls` `get_snippet` | Find and read definitions |
+| `impact_of_change` `get_architecture` `find_dead_code` | Reason about the whole |
+| `remember` `recall` `why` `forget` | Store and retrieve knowledge |
+| `session_context` | Preferences plus this project's decisions |
 
 ## Layout
 
@@ -46,7 +93,18 @@ src/recall/
 │   ├── parse.py       generic tree-sitter walker -> definitions + edges
 │   └── pipeline.py    discover -> parse -> store -> resolve
 ├── graph/query.py     search, trace, impact, architecture, dead code
-└── memory/store.py    decisions, preferences, conventions, anchors
+├── memory/store.py    decisions, preferences, conventions, anchors
+├── mcp_server.py      13 tools over stdio
+├── hooks.py           Claude Code session-start and refresh handlers
+└── cli.py             everything above, from a terminal
+
+plugin/
+├── .claude-plugin/plugin.json
+├── .mcp.json          bundles the MCP server
+├── hooks/hooks.json   SessionStart injection, PostToolUse refresh
+├── skills/recall/     when to query, when to record
+├── commands/          /recall-status
+└── scripts/           interpreter resolution
 ```
 
 ## Language support
@@ -81,6 +139,8 @@ uv pip install --python .venv/bin/python -e .
 ```
 
 State lives in `~/.recall/recall.db`. Override with `RECALL_HOME` or `RECALL_DB`.
+The plugin's launcher script finds an interpreter that can import `recall`; set
+`RECALL_PYTHON` to point it at a specific one.
 
 ## Prior art
 

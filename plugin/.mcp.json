@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "recall": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/recall-run.sh",
+      "args": ["mcp"]
+    }
+  }
+}
