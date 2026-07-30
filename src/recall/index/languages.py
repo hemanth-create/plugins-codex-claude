@@ -86,6 +86,10 @@ class LangSpec:
     #: Node types that are transparent wrappers around a definition
     #: (Python's ``decorated_definition``, TS's ``export_statement``).
     passthrough: tuple[str, ...] = ()
+    #: Subtrees not to walk at all. Haskell's ``signature`` holds a type
+    #: expression whose node type is ``function``, which would otherwise be
+    #: recorded as a definition named after the return type.
+    skip: tuple[str, ...] = ()
     #: Field name holding the callee inside a call node.
     callee_field: str = "function"
     #: Node types whose immediate function children are methods, not functions.
@@ -101,6 +105,11 @@ class LangSpec:
     docstring_style: str = ""  # "" | "python" | "jsdoc"
     #: Separator used when building qualified names.
     sep: str = "."
+    #: Leading keyword -> kind, for grammars that reuse one node type across
+    #: several constructs (Swift's class_declaration covers struct and enum).
+    keyword_kinds: dict[str, str] = field(default_factory=dict)
+    #: Callee name -> kind, for grammars where definitions are calls (Elixir).
+    call_defs: dict[str, str] = field(default_factory=dict)
 
     def def_kinds(self) -> dict[str, str]:
         merged = dict(COMMON_DEFS)
@@ -134,7 +143,7 @@ _SPECS: dict[str, LangSpec] = {
     "go": LangSpec(name="go", defs={"type_spec": KIND_TYPE}),
     "rust": LangSpec(name="rust", sep="::"),
     "java": LangSpec(name="java", callee_field="name"),
-    "c_sharp": LangSpec(name="c_sharp", callee_field="function"),
+    "csharp": LangSpec(name="csharp"),
     "c": LangSpec(name="c"),
     "cpp": LangSpec(name="cpp", sep="::"),
     "ruby": LangSpec(
@@ -143,16 +152,69 @@ _SPECS: dict[str, LangSpec] = {
         method_scopes=("class", "module"),
         sep="::",
     ),
-    "php": LangSpec(name="php", sep="\\"),
-    "bash": LangSpec(name="bash"),
+    "php": LangSpec(
+        name="php",
+        calls=COMMON_CALLS + ("member_call_expression", "scoped_call_expression"),
+        sep="\\",
+    ),
+    "bash": LangSpec(name="bash", calls=COMMON_CALLS + ("command",)),
     "lua": LangSpec(name="lua"),
-    "kotlin": LangSpec(name="kotlin"),
-    "swift": LangSpec(name="swift"),
-    "scala": LangSpec(name="scala"),
-    "elixir": LangSpec(name="elixir"),
-    "haskell": LangSpec(name="haskell"),
+    # Kotlin and Swift both funnel several constructs through class_declaration;
+    # the leading keyword is what tells them apart.
+    "kotlin": LangSpec(
+        name="kotlin",
+        keyword_kinds={"interface": KIND_INTERFACE, "object": KIND_CLASS},
+        method_scopes=("class_declaration", "object_declaration"),
+    ),
+    "swift": LangSpec(
+        name="swift",
+        defs={
+            "protocol_declaration": KIND_INTERFACE,
+            "protocol_function_declaration": KIND_METHOD,
+        },
+        keyword_kinds={
+            "struct": KIND_STRUCT,
+            "enum": KIND_ENUM,
+            "protocol": KIND_INTERFACE,
+            "actor": KIND_CLASS,
+            "extension": KIND_IMPL,
+        },
+        method_scopes=("class_declaration", "protocol_declaration"),
+    ),
+    "scala": LangSpec(
+        name="scala",
+        defs={
+            "class_definition": KIND_CLASS,
+            "trait_definition": KIND_TRAIT,
+            "object_definition": KIND_CLASS,
+            "function_definition": KIND_FUNCTION,
+            "function_declaration": KIND_FUNCTION,
+            "type_definition": KIND_TYPE,
+        },
+        method_scopes=("class_definition", "trait_definition", "object_definition"),
+    ),
+    # Elixir has no definition node at all: def/defp/defmodule are calls.
+    "elixir": LangSpec(
+        name="elixir",
+        callee_field="target",
+        call_defs={
+            "defmodule": KIND_MODULE,
+            "def": KIND_FUNCTION,
+            "defp": KIND_FUNCTION,
+            "defmacro": KIND_FUNCTION,
+            "defstruct": KIND_STRUCT,
+            "defprotocol": KIND_INTERFACE,
+        },
+    ),
+    "haskell": LangSpec(
+        name="haskell",
+        defs={"function": KIND_FUNCTION, "data_type": KIND_TYPE, "class": KIND_CLASS},
+        calls=COMMON_CALLS + ("apply",),
+        skip=("signature",),
+    ),
     "ocaml": LangSpec(name="ocaml"),
-    "zig": LangSpec(name="zig"),
+    # Zig spells its node types in caps and names functions via a `function` field.
+    "zig": LangSpec(name="zig", defs={"FnProto": KIND_FUNCTION}),
 }
 
 #: Fallback for grammars we have not tuned. The common tables alone still pull
@@ -176,7 +238,7 @@ EXTENSIONS: dict[str, str] = {
     ".go": "go",
     ".rs": "rust",
     ".java": "java",
-    ".cs": "c_sharp",
+    ".cs": "csharp",
     ".c": "c",
     ".h": "c",
     ".cc": "cpp",

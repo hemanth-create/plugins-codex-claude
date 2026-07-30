@@ -61,7 +61,7 @@ def _project_for(conn, cwd: Path):
     return best
 
 
-def _render(conn, project, cwd: Path) -> str:
+def _render(conn, project, cwd: Path, note: str = "") -> str:
     """Build the context block injected at session start."""
     from . import graph, memory
 
@@ -88,8 +88,11 @@ def _render(conn, project, cwd: Path) -> str:
         if lines:
             lines.append("")
         lines.append(
-            "This directory is not indexed. Call index_project to enable "
-            "code-graph queries and project-scoped memory."
+            note
+            or (
+                "This directory is not indexed. Call index_project to enable "
+                "code-graph queries and project-scoped memory."
+            )
         )
         return "\n".join(lines)
 
@@ -127,8 +130,45 @@ def _render(conn, project, cwd: Path) -> str:
     return "\n".join(lines)
 
 
+def _auto_index(conn, cwd: Path) -> tuple[bool, str]:
+    """Index an unseen project, if doing so is quick and clearly bounded.
+
+    Two guards, because this runs while someone waits for their session to
+    start. The directory must look like a self-contained project, so opening a
+    session in a home directory never triggers a walk of everything in it; and
+    it must be small enough that the first index is not noticeable. Anything
+    larger is left for an explicit `index_project`.
+    """
+    from .config import AUTO_INDEX_MAX_FILES, auto_index_enabled, project_root_for
+    from .index import index_project
+    from .index.discover import count_candidates
+
+    if not auto_index_enabled():
+        return False, ""
+
+    root = project_root_for(cwd)
+    if root is None:
+        return False, (
+            "This directory is not indexed and does not look like a project root. "
+            "Call index_project explicitly if you want it indexed."
+        )
+
+    size = count_candidates(root, AUTO_INDEX_MAX_FILES)
+    if size > AUTO_INDEX_MAX_FILES:
+        return False, (
+            f"{root.name} has more than {AUTO_INDEX_MAX_FILES} indexable files, so it "
+            "was not indexed automatically. Call index_project to index it once; "
+            "later sessions refresh incrementally."
+        )
+    if size == 0:
+        return False, ""
+
+    index_project(conn, root)
+    return True, ""
+
+
 def session_start() -> int:
-    """Inject preferences and project memory, and refresh a stale index."""
+    """Inject preferences and project memory, indexing the project if needed."""
     from .db import connect
     from .index import index_project
 
@@ -138,18 +178,25 @@ def session_start() -> int:
     conn = connect()
     try:
         project = _project_for(conn, cwd)
-        if project is not None:
-            # Incremental: unchanged files are skipped by hash, so this is
-            # milliseconds on an already-indexed tree. A project that has never
-            # been indexed is left alone deliberately — a first full index of an
-            # unknown repository is not something to run inside a session-start
-            # hook the user is waiting on.
+        note = ""
+
+        if project is None:
+            try:
+                indexed, note = _auto_index(conn, cwd)
+                if indexed:
+                    project = _project_for(conn, cwd)
+            except Exception:
+                note = ""
+        else:
+            # Incremental: unchanged files are skipped by hash, so this costs
+            # milliseconds on an already-indexed tree.
             try:
                 index_project(conn, Path(project["root"]))
                 project = _project_for(conn, cwd)
             except Exception:
                 pass
-        _emit("SessionStart", _render(conn, project, cwd))
+
+        _emit("SessionStart", _render(conn, project, cwd, note))
     finally:
         conn.close()
     return 0

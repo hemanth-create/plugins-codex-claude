@@ -43,9 +43,21 @@ The plugin bundles the MCP server and adds the hooks that make it automatic.
 claude plugin validate ./plugin   # optional sanity check
 ```
 
-Then add this repository as a plugin source and enable `recall`. On session
-start it injects your standing preferences and this project's recorded
-decisions; after every edit it refreshes the index in the background.
+Then add this repository as a plugin source and enable `recall`. There is
+nothing else to set up:
+
+- **First session in a project** — it indexes automatically, provided the
+  directory has a project marker (`.git`, `pyproject.toml`, `package.json`, …)
+  and fewer than 2000 indexable files. Neither guard is decoration: the first
+  keeps a session started in your home directory from walking all of it, the
+  second keeps a monorepo from stalling a session start. Anything larger asks
+  you to run `index_project` once. Disable with `RECALL_NO_AUTO_INDEX=1`.
+- **Every session** — injects your standing preferences and this project's
+  recorded decisions before the first prompt, refreshing a stale index on the way.
+- **After every edit** — re-indexes in the background, so later answers reflect
+  what just changed.
+
+Three commands: `/recall <query>`, `/remember <thing>`, `/recall-status`.
 
 ### As a plain MCP server
 
@@ -103,7 +115,7 @@ plugin/
 ├── .mcp.json          bundles the MCP server
 ├── hooks/hooks.json   SessionStart injection, PostToolUse refresh
 ├── skills/recall/     when to query, when to record
-├── commands/          /recall-status
+├── commands/          /recall, /remember, /recall-status
 └── scripts/           interpreter resolution
 ```
 
@@ -111,8 +123,38 @@ plugin/
 
 Parsing is driven by [`tree-sitter-language-pack`][pack] (306 bundled grammars)
 and a per-language table of node types rather than hand-written queries per
-language. Tuned languages get the best results; untuned grammars still yield
-definitions through the shared defaults, and adding a language is a dict entry.
+language. Adding a language is a dict entry.
+
+These are verified by a test corpus that asserts on the exact definitions and
+call edges extracted, because the failure mode is silent — a grammar whose name
+node the walker does not recognise yields zero definitions and no error:
+
+| | Definitions | Calls |
+| --- | :---: | :---: |
+| Python, TypeScript, TSX, JavaScript | ✅ | ✅ |
+| Go, Rust, Java, C#, C, C++ | ✅ | ✅ |
+| Ruby, PHP, Kotlin, Swift, Scala | ✅ | ✅ |
+| Elixir, Haskell, Lua, Bash | ✅ | ✅ |
+| Zig | ✅ | — |
+
+Zig is definition-only on purpose. Its `SuffixExpr` node covers function calls
+and field access alike, so recording it as a call would invent an edge for every
+`a.b`. Same principle as the resolver: a lower hit rate you can trust beats a
+higher one you cannot.
+
+Grammars outside this list still yield definitions through the shared node-type
+tables — they are just untested.
+
+Three quirks worth knowing about, all found by dumping real syntax trees rather
+than assuming:
+
+- Swift routes `struct`, `enum`, `protocol`, and `actor` through one
+  `class_declaration` node; Kotlin does the same for `interface`. The leading
+  keyword is what distinguishes them.
+- Elixir has no definition node at all — `def`, `defp`, and `defmodule` are
+  function calls whose first argument holds the name.
+- Haskell's type signature contains a node literally typed `function`, which
+  would otherwise be recorded as a definition named after the return type.
 
 [pack]: https://pypi.org/project/tree-sitter-language-pack/
 

@@ -77,17 +77,126 @@ def test_session_start_injects_preferences_and_project_memory(
     assert "demo:" in context
 
 
-def test_session_start_tells_claude_how_to_enable_an_unindexed_directory(
+def test_session_start_tells_claude_how_to_enable_a_bare_directory(
     tmp_path, monkeypatch, capsys
 ):
+    """A directory with no project marker is left alone, not walked."""
     monkeypatch.setenv("RECALL_DB", str(tmp_path / "empty.db"))
+    bare = tmp_path / "not-a-project"
+    bare.mkdir()
+    (bare / "notes.py").write_text("def x(): pass\n")
+
     payload = _run(
         hooks.session_start,
-        {"cwd": str(tmp_path), "hook_event_name": "SessionStart"},
+        {"cwd": str(bare), "hook_event_name": "SessionStart"},
         monkeypatch,
         capsys,
     )
-    assert "index_project" in _context(payload)
+    context = _context(payload)
+    assert "index_project" in context
+
+    from recall.db import connect as _connect
+
+    conn = _connect()
+    assert conn.execute("SELECT COUNT(*) c FROM projects").fetchone()["c"] == 0
+    conn.close()
+
+
+# --------------------------------------------------------------------------- #
+# automatic first index
+# --------------------------------------------------------------------------- #
+
+
+def test_session_start_indexes_an_unseen_project(tmp_path, project, monkeypatch, capsys):
+    """A project marker plus a modest file count means index it without asking."""
+    monkeypatch.setenv("RECALL_DB", str(tmp_path / "auto.db"))
+    (project / "pyproject.toml").write_text("[project]\nname = 'demo'\n")
+
+    payload = _run(
+        hooks.session_start,
+        {"cwd": str(project), "hook_event_name": "SessionStart"},
+        monkeypatch,
+        capsys,
+    )
+    context = _context(payload)
+    assert "demo:" in context
+    assert "indexed definitions" in context
+
+    conn = connect()
+    names = {r["name"] for r in conn.execute("SELECT name FROM nodes")}
+    conn.close()
+    assert "entrypoint" in names
+
+
+def test_auto_index_finds_the_project_root_from_a_subdirectory(
+    tmp_path, project, monkeypatch, capsys
+):
+    monkeypatch.setenv("RECALL_DB", str(tmp_path / "sub.db"))
+    (project / "pyproject.toml").write_text("[project]\nname = 'demo'\n")
+
+    _run(
+        hooks.session_start,
+        {"cwd": str(project / "pkg")},
+        monkeypatch,
+        capsys,
+    )
+    conn = connect()
+    roots = {r["root"] for r in conn.execute("SELECT root FROM projects")}
+    conn.close()
+    assert str(project.resolve()) in roots
+
+
+def test_auto_index_declines_a_project_that_is_too_large(
+    tmp_path, project, monkeypatch, capsys
+):
+    """Past the cap the first index becomes a decision, not a surprise."""
+    monkeypatch.setenv("RECALL_DB", str(tmp_path / "big.db"))
+    (project / "pyproject.toml").write_text("[project]\nname = 'demo'\n")
+    monkeypatch.setattr("recall.config.AUTO_INDEX_MAX_FILES", 1)
+
+    payload = _run(
+        hooks.session_start,
+        {"cwd": str(project)},
+        monkeypatch,
+        capsys,
+    )
+    context = _context(payload)
+    assert "not indexed automatically" in context
+    assert "index_project" in context
+
+    conn = connect()
+    assert conn.execute("SELECT COUNT(*) c FROM projects").fetchone()["c"] == 0
+    conn.close()
+
+
+def test_auto_index_can_be_switched_off(tmp_path, project, monkeypatch, capsys):
+    monkeypatch.setenv("RECALL_DB", str(tmp_path / "off.db"))
+    monkeypatch.setenv("RECALL_NO_AUTO_INDEX", "1")
+    (project / "pyproject.toml").write_text("[project]\nname = 'demo'\n")
+
+    _run(hooks.session_start, {"cwd": str(project)}, monkeypatch, capsys)
+
+    conn = connect()
+    assert conn.execute("SELECT COUNT(*) c FROM projects").fetchone()["c"] == 0
+    conn.close()
+
+
+def test_counting_candidates_stops_at_the_cap(project):
+    from recall.index.discover import count_candidates
+
+    assert count_candidates(project, cap=1) == 2  # stops as soon as it exceeds
+    assert count_candidates(project, cap=100) == 3  # app.py, widget.ts, README.md
+
+
+def test_project_root_detection(tmp_path):
+    from recall.config import project_root_for
+
+    root = tmp_path / "repo"
+    (root / "src" / "deep").mkdir(parents=True)
+    assert project_root_for(root / "src" / "deep") is None
+
+    (root / ".git").mkdir()
+    assert project_root_for(root / "src" / "deep") == root.resolve()
 
 
 def test_session_start_emits_nothing_when_there_is_nothing_to_say(
@@ -184,8 +293,21 @@ def test_plugin_components_sit_at_the_plugin_root():
     """Only plugin.json belongs under .claude-plugin/; everything else is a sibling."""
     assert (PLUGIN / "hooks" / "hooks.json").is_file()
     assert (PLUGIN / "skills" / "recall" / "SKILL.md").is_file()
-    assert (PLUGIN / "commands" / "recall-status.md").is_file()
     assert not (PLUGIN / ".claude-plugin" / "hooks").exists()
+
+
+@pytest.mark.parametrize("name", ["recall", "remember", "recall-status"])
+def test_every_command_has_frontmatter_and_a_description(name):
+    text = (PLUGIN / "commands" / f"{name}.md").read_text()
+    assert text.startswith("---"), f"{name} is missing frontmatter"
+    front = text.split("---")[1]
+    assert "description:" in front, f"{name} has no description"
+
+
+@pytest.mark.parametrize("name", ["recall", "remember"])
+def test_argument_taking_commands_use_the_placeholder(name):
+    text = (PLUGIN / "commands" / f"{name}.md").read_text()
+    assert "$ARGUMENTS" in text
 
 
 def test_hook_config_targets_real_handlers():

@@ -25,6 +25,11 @@ MAX_SIGNATURE = 200
 MAX_DOCSTRING = 600
 
 #: Node types that carry an identifier we would accept as a definition name.
+#: The spellings vary more than you would expect -- Kotlin and Swift use
+#: `simple_identifier`, Zig shouts `IDENTIFIER`, Haskell says `variable`, and
+#: Lua names a method with the whole `M.load` dot expression. Every one of these
+#: was found by dumping real trees; a grammar whose name node is missing here
+#: yields no definitions at all, silently.
 _NAME_TYPES = frozenset(
     {
         "identifier",
@@ -37,8 +42,18 @@ _NAME_TYPES = frozenset(
         "scoped_identifier",
         "qualified_identifier",
         "dotted_name",
+        "simple_identifier",
+        "IDENTIFIER",
+        "variable",
+        "dot_index_expression",
+        "object_identifier",
+        "alias",
+        "variable_name",
     }
 )
+
+#: Fields consulted, in order, when looking for a definition's name.
+_NAME_FIELDS = ("name", "type", "declarator", "path", "alias", "function")
 
 #: Values of a variable declarator that make it a function definition.
 _FUNCTION_VALUES = frozenset(
@@ -96,7 +111,7 @@ def _find_name(node: Node) -> Node | None:
     then falls back to the first identifier-ish child. C-style grammars bury the
     name inside nested declarators, so those are unwrapped.
     """
-    for field_name in ("name", "type", "declarator", "path", "alias"):
+    for field_name in _NAME_FIELDS:
         candidate = node.child_by_field_name(field_name)
         if candidate is None:
             continue
@@ -149,6 +164,53 @@ def _docstring(node: Node, spec: LangSpec) -> str:
     return " ".join(_text(literal).strip("\"'").split())[:MAX_DOCSTRING]
 
 
+def _keyword_kind(node: Node, spec: LangSpec) -> str | None:
+    """Refine a kind from the declaration's leading keyword.
+
+    Some grammars reuse one node type for several constructs: Swift parses
+    `struct`, `enum`, and `actor` all as `class_declaration`, and Kotlin does the
+    same for `interface`. Without this everything in those languages is reported
+    as a class, which is worse than useless when filtering a search by kind.
+    """
+    if not spec.keyword_kinds or not node.children:
+        return None
+    return spec.keyword_kinds.get(node.children[0].type)
+
+
+def _call_signature(node: Node) -> Node | None:
+    """The argument holding a call-shaped definition's own name and parameters."""
+    args = node.child_by_field_name("arguments")
+    if args is None:
+        # Elixir exposes the argument list as a plain child, not a named field.
+        args = next((c for c in node.named_children if c.type == "arguments"), None)
+    if args is None or not args.named_children:
+        return None
+    return args.named_children[0]
+
+
+def _call_def_name(node: Node, spec: LangSpec) -> str:
+    """Extract the name from a definition written as a call.
+
+    Elixir has no distinct definition node -- `def load(k)` is a call to `def`
+    whose first argument is itself a call to `load`. The name is one level
+    deeper than anywhere else.
+    """
+    first = _call_signature(node)
+    if first is None:
+        return ""
+    if first.type in _NAME_TYPES:
+        return _text(first)
+    inner = first.child_by_field_name(spec.callee_field) or first.child_by_field_name(
+        "function"
+    )
+    if inner is not None:
+        return _text(inner)
+    for child in first.named_children:
+        if child.type in _NAME_TYPES:
+            return _text(child)
+    return ""
+
+
 def _declarator_function(node: Node) -> bool:
     """True for ``const handler = () => {}`` style definitions."""
     if node.type != "variable_declarator":
@@ -169,6 +231,11 @@ _MEMBER_TYPES = frozenset(
         "navigation_expression",
         "scoped_type_identifier",
         "member_access_expression",
+        # PHP puts the receiver and the method name on the call node itself
+        # rather than in a separate callee node.
+        "member_call_expression",
+        "nullsafe_member_call_expression",
+        "scoped_call_expression",
     }
 )
 
@@ -189,7 +256,10 @@ def _callee_path(node: Node | None, depth: int = 0) -> str:
     if node is None or depth > 12:
         return ""
     if node.type in _NAME_TYPES:
-        return _text(node)
+        # PHP spells the receiver `$this`; normalising it to `this` lets the
+        # resolver treat it as a call on the caller's own class, which is both
+        # correct and far more reliable than matching a bare method name.
+        return _text(node).lstrip("$")
     if node.type in _MEMBER_TYPES:
         obj = next(
             (node.child_by_field_name(f) for f in _OBJECT_FIELDS
@@ -212,11 +282,32 @@ def _callee_path(node: Node | None, depth: int = 0) -> str:
 
 
 def _callee_text(node: Node, spec: LangSpec) -> str:
+    # Member-call forms keep the receiver and the method name on the call node
+    # itself, so there is no separate callee child to look up.
+    if node.child_by_field_name("object") is not None:
+        direct = _callee_path(node)
+        if direct:
+            return direct
+
     callee = node.child_by_field_name(spec.callee_field)
     if callee is None:
         callee = node.child_by_field_name("function") or node.child_by_field_name("name")
     if callee is None and node.named_children:
         callee = node.named_children[0]
+
+    # Curried application nests: Haskell's `f a b` is apply(apply(f, a), b), so
+    # the callee of the outer node is another call. Descend to the real name.
+    seen = 0
+    while callee is not None and callee.type in spec.calls and seen < 8:
+        inner = (
+            callee.child_by_field_name(spec.callee_field)
+            or callee.child_by_field_name("function")
+            or (callee.named_children[0] if callee.named_children else None)
+        )
+        if inner is None:
+            break
+        callee = inner
+        seen += 1
 
     path = _callee_path(callee)
     if path:
@@ -250,11 +341,51 @@ def parse_file(source: bytes, rel_path: str, language: str) -> FileParse:
         )
     )
 
+    #: Node ids whose subtree the walker must not visit, populated as it goes.
+    suppressed: set[int] = set()
+
+    def add_node(child: Node, kind: str, name: str, scope: int) -> int:
+        parent_qname = result.nodes[scope].qname
+        qname = f"{parent_qname}{spec.sep}{name}" if parent_qname else name
+        result.nodes.append(
+            RawNode(
+                kind=kind,
+                name=name,
+                qname=qname,
+                signature=_signature(child, source),
+                docstring=_docstring(child, spec),
+                start_line=child.start_point[0] + 1,
+                end_line=child.end_point[0] + 1,
+                parent=scope,
+            )
+        )
+        index = len(result.nodes) - 1
+
+        bases = child.child_by_field_name("superclasses") or child.child_by_field_name(
+            "interfaces"
+        )
+        if bases is not None:
+            for base in bases.named_children:
+                base_name = " ".join(_text(base).split())
+                if base_name:
+                    result.edges.append(
+                        RawEdge(
+                            src=index,
+                            kind="INHERITS",
+                            target=base_name[:200],
+                            line=child.start_point[0] + 1,
+                        )
+                    )
+        return index
+
     def walk(node: Node, scope: int, scope_type: str, depth: int) -> None:
         if depth > MAX_DEPTH:
             return
         for child in node.named_children:
             ntype = child.type
+
+            if ntype in spec.skip or child.id in suppressed:
+                continue
 
             if ntype in spec.passthrough:
                 walk(child, scope, scope_type, depth + 1)
@@ -274,6 +405,23 @@ def parse_file(source: bytes, rel_path: str, language: str) -> FileParse:
 
             if ntype in spec.calls:
                 target = _callee_text(child, spec)
+
+                # A call that is really a definition (Elixir's def/defmodule).
+                declared = spec.call_defs.get(target) if spec.call_defs else None
+                if declared is not None:
+                    name = _call_def_name(child, spec)
+                    if name:
+                        index = add_node(child, declared, name, scope)
+                        # The definition's own signature sits in the argument
+                        # list; walking it would record the function as calling
+                        # itself. Suppress just that node -- Elixir's `do:`
+                        # shorthand keeps the body in the same argument list.
+                        signature = _call_signature(child)
+                        if signature is not None:
+                            suppressed.add(signature.id)
+                        walk(child, index, ntype, depth + 1)
+                        continue
+
                 if target:
                     result.edges.append(
                         RawEdge(
@@ -299,41 +447,11 @@ def parse_file(source: bytes, rel_path: str, language: str) -> FileParse:
                 walk(child, scope, scope_type, depth + 1)
                 continue
 
+            kind = _keyword_kind(child, spec) or kind
             if kind == "function" and scope_type in spec.method_scopes:
                 kind = KIND_METHOD
 
-            parent_qname = result.nodes[scope].qname
-            qname = f"{parent_qname}{spec.sep}{name}" if parent_qname else name
-            result.nodes.append(
-                RawNode(
-                    kind=kind,
-                    name=name,
-                    qname=qname,
-                    signature=_signature(child, source),
-                    docstring=_docstring(child, spec),
-                    start_line=child.start_point[0] + 1,
-                    end_line=child.end_point[0] + 1,
-                    parent=scope,
-                )
-            )
-            index = len(result.nodes) - 1
-
-            superclasses = child.child_by_field_name("superclasses") or child.child_by_field_name(
-                "interfaces"
-            )
-            if superclasses is not None:
-                for base in superclasses.named_children:
-                    base_name = " ".join(_text(base).split())
-                    if base_name:
-                        result.edges.append(
-                            RawEdge(
-                                src=index,
-                                kind="INHERITS",
-                                target=base_name[:200],
-                                line=child.start_point[0] + 1,
-                            )
-                        )
-
+            index = add_node(child, kind, name, scope)
             walk(child, index, ntype, depth + 1)
 
     walk(tree.root_node, 0, "", 0)
