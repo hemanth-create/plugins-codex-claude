@@ -11,6 +11,32 @@ from pathlib import Path
 
 ENV_HOME = "RECALL_HOME"
 ENV_DB = "RECALL_DB"
+ENV_NO_AUTO_INDEX = "RECALL_NO_AUTO_INDEX"
+
+#: Ceiling for indexing a project automatically at session start. Past this the
+#: first index is slow enough that it should be a decision, not a surprise.
+AUTO_INDEX_MAX_FILES = 2000
+
+#: Files that mark a directory as a bounded project. Without one of these an
+#: unindexed directory is left alone -- starting a session in a home directory
+#: should not kick off a walk of everything in it.
+PROJECT_MARKERS = (
+    ".git",
+    "pyproject.toml",
+    "setup.py",
+    "package.json",
+    "Cargo.toml",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "Gemfile",
+    "composer.json",
+    "mix.exs",
+    "build.sbt",
+    "CMakeLists.txt",
+    "Makefile",
+)
 
 #: Files larger than this are recorded but not parsed. Generated bundles and
 #: vendored blobs are the usual offenders and they poison the graph.
@@ -62,3 +88,21 @@ def db_path() -> Path:
 
 def log_path() -> Path:
     return home() / "logs" / "recall.log"
+
+
+def auto_index_enabled() -> bool:
+    """Whether a session may index an unseen project without being asked."""
+    return os.environ.get(ENV_NO_AUTO_INDEX, "").strip().lower() not in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def project_root_for(path: Path) -> Path | None:
+    """Nearest ancestor of `path` that looks like a self-contained project."""
+    current = path.resolve()
+    for candidate in [current, *current.parents]:
+        if any((candidate / marker).exists() for marker in PROJECT_MARKERS):
+            return candidate
+    return None

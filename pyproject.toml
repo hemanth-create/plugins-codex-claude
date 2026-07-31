@@ -14,6 +14,8 @@ dependencies = [
 
 [project.scripts]
 recall = "recall.cli:main"
+recall-mcp = "recall.mcp_server:main"
+recall-hook = "recall.hooks:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]

@@ -7,6 +7,7 @@ import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 
 import pathspec
 
@@ -65,11 +66,9 @@ def git_head(root: Path) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def discover(root: Path) -> list[DiscoveredFile]:
-    """Walk `root` and return every file we know how to record."""
-    root = root.resolve()
+def _candidates(root: Path) -> Iterator[tuple[Path, str, str]]:
+    """Yield (absolute path, relative path, language) for indexable files."""
     ignores = _load_ignores(root)
-    found: list[DiscoveredFile] = []
 
     for dirpath, dirnames, filenames in os.walk(root):
         current = Path(dirpath)
@@ -90,23 +89,46 @@ def discover(root: Path) -> list[DiscoveredFile]:
             if ignores.match_file(rel):
                 continue
             lang = language_for_path(rel)
-            if lang is None:
-                continue
-            try:
-                size = abs_path.stat().st_size
-                digest = hash_file(abs_path)
-            except OSError:
-                continue
-            found.append(
-                DiscoveredFile(
-                    path=rel,
-                    abs_path=abs_path,
-                    lang=lang,
-                    size=size,
-                    sha256=digest,
-                    parsable=size <= MAX_PARSE_BYTES,
-                )
+            if lang is not None:
+                yield abs_path, rel, lang
+
+
+def count_candidates(root: Path, cap: int) -> int:
+    """Count indexable files, stopping once `cap` is exceeded.
+
+    Used to size a directory before deciding whether to index it automatically.
+    Deliberately does not hash anything -- hashing is the expensive part of
+    discovery, and the answer here is only ever "small enough or not".
+    """
+    total = 0
+    for _ in _candidates(root.resolve()):
+        total += 1
+        if total > cap:
+            break
+    return total
+
+
+def discover(root: Path) -> list[DiscoveredFile]:
+    """Walk `root` and return every file we know how to record."""
+    root = root.resolve()
+    found: list[DiscoveredFile] = []
+
+    for abs_path, rel, lang in _candidates(root):
+        try:
+            size = abs_path.stat().st_size
+            digest = hash_file(abs_path)
+        except OSError:
+            continue
+        found.append(
+            DiscoveredFile(
+                path=rel,
+                abs_path=abs_path,
+                lang=lang,
+                size=size,
+                sha256=digest,
+                parsable=size <= MAX_PARSE_BYTES,
             )
+        )
 
     found.sort(key=lambda f: f.path)
     return found
